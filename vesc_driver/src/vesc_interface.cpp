@@ -38,7 +38,6 @@
 #include <mutex>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "vesc_driver/vesc_packet_factory.hpp"
@@ -50,16 +49,9 @@ namespace vesc_driver
 class VescInterface::Impl
 {
 public:
-  Impl()
-  : owned_ctx{new IoContext(2)},
-    serial_driver_{new drivers::serial_driver::SerialDriver(*owned_ctx)}
-  {}
-  void packet_creation_thread();
-  void on_configure();
+  void process_data(Buffer & data, const size_t & bytes_read);
   void connect(const std::string & port);
 
-  bool packet_thread_run_;
-  std::unique_ptr<std::thread> packet_thread_;
   PacketHandlerFunction packet_handler_;
   ErrorHandlerFunction error_handler_;
   std::unique_ptr<drivers::serial_driver::SerialPortConfig> device_config_;
@@ -67,85 +59,75 @@ public:
   std::unique_ptr<IoContext> owned_ctx{};
   std::unique_ptr<drivers::serial_driver::SerialDriver> serial_driver_;
 
-  ~Impl()
-  {
-    if (owned_ctx) {
-      owned_ctx->waitForExit();
-    }
-  }
-
 private:
   std::vector<uint8_t> buffer_;
 };
 
-void VescInterface::Impl::packet_creation_thread()
+void VescInterface::Impl::process_data(Buffer & data, const size_t & bytes_read)
 {
-  static auto temp_buffer = Buffer(2048, 0);
-  while (packet_thread_run_) {
-    const auto bytes_read = serial_driver_->port()->receive(temp_buffer);
-    buffer_.reserve(buffer_.size() + temp_buffer.size());
-    buffer_.insert(buffer_.end(), temp_buffer.begin(), temp_buffer.begin() + bytes_read);
-    int bytes_needed = VescFrame::VESC_MIN_FRAME_SIZE;
-    if (!buffer_.empty()) {
-      // search buffer for valid packet(s)
-      auto iter = buffer_.begin();
-      auto iter_begin = buffer_.begin();
-      while (iter != buffer_.end()) {
-        // check if valid start-of-frame character
-        if (VescFrame::VESC_SOF_VAL_SMALL_FRAME == *iter ||
-          VescFrame::VESC_SOF_VAL_LARGE_FRAME == *iter)
-        {
-          // good start, now attempt to create packet
-          std::string error;
-          VescPacketConstPtr packet =
-            VescPacketFactory::createPacket(iter, buffer_.end(), &bytes_needed, &error);
-          if (packet) {
-            // good packet, check if we skipped any data
-            if (std::distance(iter_begin, iter) > 0) {
-              std::ostringstream ss;
-              ss << "Out-of-sync with VESC, unknown data leading valid frame. Discarding " <<
-                std::distance(iter_begin, iter) << " bytes.";
-              error_handler_(ss.str());
-            }
-            // call packet handler
-            packet_handler_(packet);
-            // update state
-            iter = iter + packet->frame().size();
-            iter_begin = iter;
-            // continue to look for another frame in buffer
-            continue;
-          } else if (bytes_needed > 0) {
-            // need more data, break out of while loop
-            break;  // for (iter_sof...
-          } else {
-            // else, this was not a packet, move on to next byte
-            error_handler_(error);
+  buffer_.reserve(buffer_.size() + bytes_read);
+  buffer_.insert(buffer_.end(), data.begin(), data.begin() + bytes_read);
+  int bytes_needed = VescFrame::VESC_MIN_FRAME_SIZE;
+  if (!buffer_.empty()) {
+    // search buffer for valid packet(s)
+    auto iter = buffer_.begin();
+    auto iter_begin = buffer_.begin();
+    while (iter != buffer_.end()) {
+      // check if valid start-of-frame character
+      if (VescFrame::VESC_SOF_VAL_SMALL_FRAME == *iter ||
+        VescFrame::VESC_SOF_VAL_LARGE_FRAME == *iter)
+      {
+        // good start, now attempt to create packet
+        std::string error;
+        VescPacketConstPtr packet =
+          VescPacketFactory::createPacket(iter, buffer_.end(), &bytes_needed, &error);
+        if (packet) {
+          // good packet, check if we skipped any data
+          if (std::distance(iter_begin, iter) > 0) {
+            std::ostringstream ss;
+            ss << "Out-of-sync with VESC, unknown data leading valid frame. Discarding " <<
+              std::distance(iter_begin, iter) << " bytes.";
+            error_handler_(ss.str());
           }
+          // call packet handler
+          packet_handler_(packet);
+          // update state
+          iter = iter + packet->frame().size();
+          iter_begin = iter;
+          // continue to look for another frame in buffer
+          continue;
+        } else if (bytes_needed > 0) {
+          // need more data, break out of while loop
+          break;  // for (iter_sof...
+        } else {
+          // else, this was not a packet, move on to next byte
+          error_handler_(error);
         }
-
-        iter++;
       }
 
-      // if iter is at the end of the buffer, more bytes are needed
-      if (iter == buffer_.end()) {
-        bytes_needed = VescFrame::VESC_MIN_FRAME_SIZE;
-      }
-
-      // erase "used" buffer
-      if (std::distance(iter_begin, iter) > 0) {
-        std::ostringstream ss;
-        ss << "Out-of-sync with VESC, discarding " << std::distance(iter_begin, iter) << " bytes.";
-        error_handler_(ss.str());
-      }
-      buffer_.erase(buffer_.begin(), iter);
+      iter++;
     }
-    // Only attempt to read every 5 ms
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // if iter is at the end of the buffer, more bytes are needed
+    if (iter == buffer_.end()) {
+      bytes_needed = VescFrame::VESC_MIN_FRAME_SIZE;
+    }
+
+    // erase "used" buffer
+    if (std::distance(iter_begin, iter) > 0) {
+      std::ostringstream ss;
+      ss << "Out-of-sync with VESC, discarding " << std::distance(iter_begin, iter) << " bytes.";
+      error_handler_(ss.str());
+    }
+    buffer_.erase(buffer_.begin(), iter);
   }
 }
 
 void VescInterface::Impl::connect(const std::string & port)
 {
+  buffer_.clear();
+  owned_ctx = std::make_unique<IoContext>(1);
+  serial_driver_ = std::make_unique<drivers::serial_driver::SerialDriver>(*owned_ctx);
   uint32_t baud_rate = 115200;
   auto fc = drivers::serial_driver::FlowControl::HARDWARE;
   auto pt = drivers::serial_driver::Parity::NONE;
@@ -156,6 +138,8 @@ void VescInterface::Impl::connect(const std::string & port)
   if (!serial_driver_->port()->is_open()) {
     serial_driver_->port()->open();
   }
+  serial_driver_->port()->async_receive(
+    std::bind(&Impl::process_data, this, std::placeholders::_1, std::placeholders::_2));
 }
 
 VescInterface::VescInterface(
@@ -196,38 +180,38 @@ void VescInterface::connect(const std::string & port)
   if (isConnected()) {
     throw SerialException("Already connected to serial port.");
   }
+  disconnect();
 
   // connect to serial port
   try {
     impl_->connect(port);
   } catch (const std::exception & e) {
+    disconnect();
     std::stringstream ss;
     ss << "Failed to open the serial port " << port << " to the VESC. " << e.what();
     throw SerialException(ss.str().c_str());
   }
-
-  // start up a monitoring thread
-  impl_->packet_thread_run_ = true;
-  impl_->packet_thread_ = std::unique_ptr<std::thread>(
-    new std::thread(
-      &VescInterface::Impl::packet_creation_thread, impl_.get()));
 }
 
 void VescInterface::disconnect()
 {
-  // todo - mutex?
-
+  // Stop and join callbacks before closing/resetting their port and buffers.
+  // A blocking receive would otherwise hang forever when the VESC is silent.
+  if (impl_->owned_ctx) {
+    impl_->owned_ctx->waitForExit();
+  }
   if (isConnected()) {
-    // bring down read thread
-    impl_->packet_thread_run_ = false;
-    requestFWVersion();
-    impl_->packet_thread_->join();
     impl_->serial_driver_->port()->close();
   }
+  impl_->serial_driver_.reset();
+  impl_->owned_ctx.reset();
 }
 
 bool VescInterface::isConnected() const
 {
+  if (!impl_->serial_driver_) {
+    return false;
+  }
   auto port = impl_->serial_driver_->port();
   if (port) {
     return port->is_open();

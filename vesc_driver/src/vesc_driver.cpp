@@ -62,25 +62,24 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   speed_limit_(this, "speed"),
   position_limit_(this, "position"),
   servo_limit_(this, "servo", 0.0, 1.0),
-  driver_mode_(MODE_INITIALIZING),
+  driver_mode_(MODE_DISCONNECTED),
   fw_version_major_(-1),
   fw_version_minor_(-1)
 {
   // get vesc serial port address
-  std::string port = declare_parameter<std::string>("port", "");
+  port_ = declare_parameter<std::string>("port", "");
+  reconnect_period_sec_ = declare_parameter<double>("reconnect_period_sec", 2.0);
+  connection_timeout_sec_ = declare_parameter<double>("connection_timeout_sec", 2.0);
+  if (!std::isfinite(reconnect_period_sec_) || reconnect_period_sec_ <= 0.0) {
+    throw std::invalid_argument("reconnect_period_sec must be finite and positive");
+  }
+  if (!std::isfinite(connection_timeout_sec_) || connection_timeout_sec_ <= 0.0) {
+    throw std::invalid_argument("connection_timeout_sec must be finite and positive");
+  }
   imu_frame_ = declare_parameter<std::string>("imu_frame", "vesc");
   motor_command_timeout_sec_ = declare_parameter<double>("motor_command_timeout_sec", 0.25);
   if (!std::isfinite(motor_command_timeout_sec_) || motor_command_timeout_sec_ <= 0.0) {
     throw std::invalid_argument("motor_command_timeout_sec must be finite and positive");
-  }
-
-  // attempt to connect to the serial port
-  try {
-    vesc_.connect(port);
-  } catch (SerialException e) {
-    RCLCPP_FATAL(get_logger(), "Failed to connect to the VESC, %s.", e.what());
-    rclcpp::shutdown();
-    return;
   }
 
   // create vesc state (telemetry) publisher
@@ -109,14 +108,50 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   servo_sub_ = create_subscription<Float64>(
     "commands/servo/position", rclcpp::QoS{10}, std::bind(&VescDriver::servoCallback, this, _1));
 
+  // Publishers must exist before the serial receive callback can run.
+  connect();
+
   // create a 200Hz timer, used for state machine & polling VESC telemetry
   timer_ = create_wall_timer(5ms, std::bind(&VescDriver::timerCallback, this));
   command_watchdog_timer_ = create_wall_timer(
     50ms, std::bind(&VescDriver::commandWatchdogCallback, this));
 }
 
+VescDriver::~VescDriver()
+{
+  // Finish serial callbacks before destroying their publishers and state.
+  vesc_.disconnect();
+}
+
+void VescDriver::scheduleReconnect()
+{
+  driver_mode_ = MODE_DISCONNECTED;
+  vesc_.disconnect();
+  motor_command_stale_ = true;
+  last_motor_command_time_ = std::chrono::steady_clock::time_point{};
+  next_reconnect_time_ = std::chrono::steady_clock::now() +
+    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+    std::chrono::duration<double>(reconnect_period_sec_));
+}
+
+void VescDriver::connect()
+{
+  fw_version_major_ = -1;
+  fw_version_minor_ = -1;
+  last_packet_time_ = std::chrono::steady_clock::now().time_since_epoch().count();
+  try {
+    vesc_.connect(port_);
+    driver_mode_ = MODE_INITIALIZING;
+    RCLCPP_INFO(get_logger(), "VESC serial port opened; waiting for firmware version");
+  } catch (const SerialException & e) {
+    scheduleReconnect();
+    RCLCPP_WARN(
+      get_logger(), "Failed to connect to the VESC: %s Retrying in %.1f s",
+      e.what(), reconnect_period_sec_);
+  }
+}
+
 /* TODO or TO-THINKABOUT LIST
-  - what should we do on startup? send brake or zero command?
   - what to do if the vesc interface gives an error?
   - check version number against know compatable?
   - should we wait until we receive telemetry before sending commands?
@@ -128,15 +163,29 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
 
 void VescDriver::timerCallback()
 {
-  // VESC interface should not unexpectedly disconnect, but test for it anyway
-  if (!vesc_.isConnected()) {
-    RCLCPP_FATAL(get_logger(), "Unexpectedly disconnected from serial port.");
-    rclcpp::shutdown();
+  const auto steady_now = std::chrono::steady_clock::now();
+  if (driver_mode_ == MODE_DISCONNECTED) {
+    if (steady_now >= next_reconnect_time_) {
+      connect();
+    }
+    return;
+  }
+
+  const auto last_packet = std::chrono::steady_clock::time_point(
+    std::chrono::steady_clock::duration(last_packet_time_.load()));
+  if (!vesc_.isConnected() ||
+    std::chrono::duration<double>(steady_now - last_packet).count() > connection_timeout_sec_)
+  {
+    scheduleReconnect();
+    RCLCPP_WARN(
+      get_logger(), "VESC connection lost or timed out; retrying in %.1f s",
+      reconnect_period_sec_);
     return;
   }
 
   /*
    * Driver state machine, modes:
+   *  DISCONNECTED - wait for the next connection attempt
    *  INITIALIZING - request and wait for vesc version
    *  OPERATING - receiving commands from subscriber topics
    */
@@ -146,7 +195,9 @@ void VescDriver::timerCallback()
     if (fw_version_major_ >= 0 && fw_version_minor_ >= 0) {
       RCLCPP_INFO(
         get_logger(), "Connected to VESC with firmware version %d.%d",
-        fw_version_major_, fw_version_minor_);
+        fw_version_major_.load(), fw_version_minor_.load());
+      // Start each connection stopped; only a new ROS command may resume motion.
+      vesc_.setSpeed(0.0);
       driver_mode_ = MODE_OPERATING;
     }
   } else if (driver_mode_ == MODE_OPERATING) {
@@ -186,6 +237,7 @@ void VescDriver::commandWatchdogCallback()
 
 void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & packet)
 {
+  last_packet_time_ = std::chrono::steady_clock::now().time_since_epoch().count();
   if (packet->name() == "Values") {
     std::shared_ptr<VescPacketValues const> values =
       std::dynamic_pointer_cast<VescPacketValues const>(packet);
@@ -222,7 +274,6 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
   } else if (packet->name() == "FWVersion") {
     std::shared_ptr<VescPacketFWVersion const> fw_version =
       std::dynamic_pointer_cast<VescPacketFWVersion const>(packet);
-    // todo: might need lock here
     fw_version_major_ = fw_version->fwMajor();
     fw_version_minor_ = fw_version->fwMinor();
     RCLCPP_INFO(

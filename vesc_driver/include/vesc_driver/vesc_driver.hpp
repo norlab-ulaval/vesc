@@ -39,6 +39,7 @@
 #include <vesc_msgs/msg/vesc_imu.hpp>
 #include <vesc_msgs/msg/vesc_imu_stamped.hpp>
 #include <experimental/optional>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -60,6 +61,7 @@ class VescDriver
 {
 public:
   explicit VescDriver(const rclcpp::NodeOptions & options);
+  ~VescDriver() override;
 
 private:
   // interface to the VESC
@@ -113,9 +115,16 @@ private:
   std::chrono::steady_clock::time_point last_motor_command_time_{};
   bool motor_command_stale_ = true;
 
+  std::string port_;
+  double reconnect_period_sec_;
+  double connection_timeout_sec_;
+  std::chrono::steady_clock::time_point next_reconnect_time_{};
+  std::atomic<std::chrono::steady_clock::duration::rep> last_packet_time_{0};
+
   // driver modes (possible states)
   typedef enum
   {
+    MODE_DISCONNECTED,
     MODE_INITIALIZING,
     MODE_OPERATING
   }
@@ -123,8 +132,8 @@ private:
 
   // other variables
   driver_mode_t driver_mode_;           ///< driver state machine mode (state)
-  int fw_version_major_;                ///< firmware major version reported by vesc
-  int fw_version_minor_;                ///< firmware minor version reported by vesc
+  std::atomic<int> fw_version_major_;    ///< firmware major version reported by vesc
+  std::atomic<int> fw_version_minor_;    ///< firmware minor version reported by vesc
 
   // ROS callbacks
   void brakeCallback(const Float64::SharedPtr brake);
@@ -136,6 +145,8 @@ private:
   void timerCallback();
   void commandWatchdogCallback();
   void recordMotorCommand();
+  void connect();
+  void scheduleReconnect();
 };
 
 }  // namespace vesc_driver
